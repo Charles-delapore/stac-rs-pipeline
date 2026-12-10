@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Theme C: High-Resolution Forest Canopy Height (Meta 1m & ETH 10m) + 3D Terrain Hillshade (Copernicus DEM)
+Theme C: High-Resolution Forest Canopy Height (Meta/WRI 1 m) + 3D Terrain Hillshade (Copernicus DEM)
 Science-Journal-Grade 4-Panel Figure Pipeline (1600x1200, 4:3 Upwork Portfolio & 300 DPI Print)
 
 Real-data mode (default): Streams Copernicus DEM GLO-30 from Microsoft Planetary Computer STAC,
-ETH Global Canopy Height (10 m, 2020) COGs, and Meta/WRI 1m Canopy Height COGs from AWS Open Data S3.
+and Meta/WRI 1 m Canopy Height COGs from AWS Open Data S3 (`dataforgood-fb-data`).
+The Meta tiles are EPSG:3857; every window is reprojected to the local UTM CRS before
+statistics or overlay, so canopy heights and DEM terrain share one metric grid.
 
 Layout verification mode (--verify-layout): Tests the full 4-panel Matplotlib rendering engine,
 multi-directional hillshade fusion, zoom-box inset, elevation-canopy ridge profile, and altitudinal stratification.
@@ -31,27 +33,72 @@ plt.rcParams.update({
 })
 
 STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
-META_TILES_GEOJSON = "https://dataforgood-fb-forests.s3.amazonaws.com/forests/v1/alsgedi_global_v6_float/tiles.geojson"
+META_BUCKET = (
+    "https://dataforgood-fb-data.s3.amazonaws.com/"
+    "forests/v1/alsgedi_global_v6_float/chm"
+)
+META_ZOOM = 9  # Meta/WRI COGs are organised as Bing QuadKey tiles at zoom 9
 
 
-def eth_tile_name(lat: float, lon: float) -> str:
-    """Return 3-deg ETH Global Canopy Height tile ID (e.g. N36W120)."""
-    lat_sw = int(math.floor(lat / 3.0) * 3)
-    lon_sw = int(math.floor(lon / 3.0) * 3)
-    ns = f"N{lat_sw:02d}" if lat_sw >= 0 else f"S{abs(lat_sw):02d}"
-    ew = f"E{lon_sw:03d}" if lon_sw >= 0 else f"W{abs(lon_sw):03d}"
-    return f"{ns}{ew}"
+def _lon_to_tile_x(lon: float, zoom: int) -> int:
+    return int((lon + 180.0) / 360.0 * (1 << zoom))
+
+
+def _lat_to_tile_y(lat: float, zoom: int) -> int:
+    n = 1 << zoom
+    return int(
+        (1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n
+    )
+
+
+def quadkey(lat: float, lon: float, zoom: int = META_ZOOM) -> str:
+    """Return the standard Bing QuadKey used by the Meta/WRI COG filenames."""
+    x = _lon_to_tile_x(lon, zoom)
+    y = _lat_to_tile_y(lat, zoom)
+    key = []
+    for level in range(zoom, 0, -1):
+        digit = 0
+        mask = 1 << (level - 1)
+        if x & mask:
+            digit += 1
+        if y & mask:
+            digit += 2
+        key.append(str(digit))
+    return "".join(key)
+
+
+def quadkeys_for_bbox(
+    bbox: tuple[float, float, float, float], zoom: int = META_ZOOM
+) -> list[str]:
+    """Return every Meta/WRI QuadKey intersecting a lon/lat bbox."""
+    lon_min, lat_min, lon_max, lat_max = bbox
+    x_min = _lon_to_tile_x(lon_min, zoom)
+    x_max = _lon_to_tile_x(lon_max, zoom)
+    y_min = _lat_to_tile_y(lat_max, zoom)  # north
+    y_max = _lat_to_tile_y(lat_min, zoom)  # south
+    keys = []
+    for x in range(x_min, x_max + 1):
+        for y in range(y_min, y_max + 1):
+            key = []
+            for level in range(zoom, 0, -1):
+                digit = 0
+                mask = 1 << (level - 1)
+                if x & mask:
+                    digit += 1
+                if y & mask:
+                    digit += 2
+                key.append(str(digit))
+            keys.append("".join(key))
+    return keys
 
 
 def fetch_real_data(bbox: tuple[float, float, float, float]) -> dict:
     """Stream Copernicus DEM 30m, ETH 10m Canopy Height, and Meta 1m Canopy Height COGs."""
     import pystac_client
     import planetary_computer
-    import geopandas as gpd
     import rasterio
     from rasterio.warp import transform_bounds, Resampling
     from rasterio.vrt import WarpedVRT
-    from shapely.geometry import box
 
     lon_c = 0.5 * (bbox[0] + bbox[2])
     lat_c = 0.5 * (bbox[1] + bbox[3])
@@ -74,44 +121,51 @@ def fetch_real_data(bbox: tuple[float, float, float, float]) -> dict:
                 tile = vrt.read(1).astype("float32")
                 dem = np.where(np.isfinite(tile), tile, dem)
 
-    # 2. ETH Global Canopy Height 10m (2020)
-    tile_id = eth_tile_name(lat_c, lon_c)
-    eth_url = f"https://share.phys.ethz.ch/~pf/nlangdata/ETH_GlobalCanopyHeight_10m_2020_version1/3deg_cogs/ETH_GlobalCanopyHeight_10m_2020_{tile_id}_Map.tif"
-    print(f"Streaming ETH 10m Canopy Height: {eth_url}")
-    with rasterio.open(eth_url) as src:
-        with WarpedVRT(src, crs=crs, transform=transform, width=w, height=h, resampling=Resampling.bilinear) as vrt:
-            chm_eth = vrt.read(1).astype("float32")
-            chm_eth = np.where((chm_eth >= 0) & (chm_eth < 120), chm_eth, 0.0)
-
-    # 3. Meta/WRI 1m Canopy Height (S3 Open Data) for high-res zoom box at center
+    # 2. Meta/WRI 1 m Canopy Height (AWS Open Data, EPSG:3857 source tiles).
+    #    Read only the target windows and reproject every tile to the local UTM grid
+    #    before any statistic or overlay, so canopy and DEM share one metric grid.
     zoom_half_m = 400.0
     cx, cy = 0.5 * (left + right), 0.5 * (bottom + top)
     z_left, z_right = cx - zoom_half_m, cx + zoom_half_m
     z_bottom, z_top = cy - zoom_half_m, cy + zoom_half_m
-    zw = zh = 400  # 2m display grid of 1m Meta data (800m x 800m)
+    zw = zh = 400  # 2 m display grid of 1 m Meta data (800 m x 800 m)
     z_transform = rasterio.transform.from_origin(z_left, z_top, 2.0, 2.0)
-    chm_meta_zoom = np.zeros((zh, zw), dtype="float32")
+    chm_10m = np.full((h, w), np.nan, dtype="float32")
+    chm_zoom = np.zeros((zh, zw), dtype="float32")
+    keys = quadkeys_for_bbox(bbox)
+    print(f"Meta/WRI QuadKeys: {', '.join(keys)}")
+    read_any = False
+    for key in keys:
+        meta_url = f"{META_BUCKET}/{key}.tif"
+        print(f"Streaming Meta/WRI 1 m Canopy Height: {meta_url}")
+        try:
+            with rasterio.open(meta_url) as src:
+                with WarpedVRT(
+                    src, crs=crs, transform=transform, width=w, height=h,
+                    resampling=Resampling.bilinear,
+                ) as vrt:
+                    arr = vrt.read(1).astype("float32")
+                valid = np.isfinite(arr) & (arr >= 0) & (arr < 120)
+                chm_10m = np.where(valid, arr, chm_10m)
+                with WarpedVRT(
+                    src, crs=crs, transform=z_transform, width=zw, height=zh,
+                    resampling=Resampling.bilinear,
+                ) as vrt:
+                    arr_zoom = vrt.read(1).astype("float32")
+                valid_zoom = np.isfinite(arr_zoom) & (arr_zoom >= 0) & (arr_zoom < 120)
+                chm_zoom = np.where(valid_zoom, arr_zoom, chm_zoom)
+                read_any = True
+        except Exception as exc:  # noqa: BLE001 - keep reading other tiles
+            print(f"Warning: failed to read {meta_url}: {exc}")
 
-    tiles_gdf = gpd.read_file(META_TILES_GEOJSON)
-    hits = tiles_gdf[tiles_gdf.intersects(box(*bbox))]
-    if len(hits) > 0:
-        qk = str(hits.iloc[0]["tile"])
-        meta_url = f"https://dataforgood-fb-forests.s3.amazonaws.com/forests/v1/alsgedi_global_v6_float/chm/{qk}.tif"
-        print(f"Streaming Meta 1m Canopy Height: {meta_url}")
-        with rasterio.open(meta_url) as src:
-            with WarpedVRT(src, crs=crs, transform=z_transform, width=zw, height=zh, resampling=Resampling.bilinear) as vrt:
-                arr = vrt.read(1).astype("float32")
-                chm_meta_zoom = np.where((arr >= 0) & (arr < 120), arr, 0.0)
-    else:
-        print("Warning: No Meta 1m tile found for center zoom; falling back to ETH 10m zoom.")
-        with rasterio.open(eth_url) as src:
-            with WarpedVRT(src, crs=crs, transform=z_transform, width=zw, height=zh, resampling=Resampling.bilinear) as vrt:
-                chm_meta_zoom = np.clip(vrt.read(1).astype("float32"), 0.0, 120.0)
+    if not read_any:
+        raise RuntimeError("No Meta/WRI canopy tile could be read for the requested bbox")
+    chm_10m = np.nan_to_num(chm_10m, nan=0.0)
 
     return {
         "dem": dem,
-        "chm_10m": chm_eth,
-        "chm_1m_zoom": chm_meta_zoom,
+        "chm_10m": chm_10m,
+        "chm_1m_zoom": chm_zoom,
         "extent_km": [0.0, w * res_m / 1000.0, 0.0, h * res_m / 1000.0],
         "zoom_box_km": [
             (z_left - left) / 1000.0,
@@ -170,7 +224,7 @@ def render_science_figure(data: dict, out_png: Path, site_label: str = "Yosemite
     )
     fig.text(
         0.045, 0.933,
-        f"Data: Meta/WRI 1 m & ETH 10 m Canopy Height + Copernicus DEM GLO-30  |  CRS: {data['crs_str']}  |  Hillshade-Fused Analysis",
+        f"Data: Meta/WRI 1 m Canopy Height + Copernicus DEM GLO-30  |  CRS: {data['crs_str']}  |  Reprojected from EPSG:3857, Hillshade-Fused Analysis",
         fontsize=10.2, color="#475569", va="top",
     )
 
