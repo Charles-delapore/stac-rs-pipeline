@@ -93,7 +93,7 @@ def quadkeys_for_bbox(
 
 
 def fetch_real_data(bbox: tuple[float, float, float, float]) -> dict:
-    """Stream Copernicus DEM 30m, ETH 10m Canopy Height, and Meta 1m Canopy Height COGs."""
+    """Stream Copernicus DEM 30 m and Meta/WRI 1 m Canopy Height COGs."""
     import pystac_client
     import planetary_computer
     import rasterio
@@ -107,7 +107,7 @@ def fetch_real_data(bbox: tuple[float, float, float, float]) -> dict:
     crs = f"EPSG:{epsg}"
 
     left, bottom, right, top = transform_bounds("EPSG:4326", crs, *bbox)
-    res_m = 10.0  # 10m analysis grid for DEM + ETH + Meta overview
+    res_m = 10.0  # 10 m analysis grid for DEM + Meta/WRI overview
     w = int((right - left) / res_m)
     h = int((top - bottom) / res_m)
     transform = rasterio.transform.from_origin(left, top, res_m, res_m)
@@ -130,7 +130,7 @@ def fetch_real_data(bbox: tuple[float, float, float, float]) -> dict:
     z_bottom, z_top = cy - zoom_half_m, cy + zoom_half_m
     zw = zh = 400  # 2 m display grid of 1 m Meta data (800 m x 800 m)
     z_transform = rasterio.transform.from_origin(z_left, z_top, 2.0, 2.0)
-    chm_10m = np.full((h, w), np.nan, dtype="float32")
+    chm_10m = np.zeros((h, w), dtype="float32")
     chm_zoom = np.zeros((zh, zw), dtype="float32")
     keys = quadkeys_for_bbox(bbox)
     print(f"Meta/WRI QuadKeys: {', '.join(keys)}")
@@ -146,14 +146,16 @@ def fetch_real_data(bbox: tuple[float, float, float, float]) -> dict:
                 ) as vrt:
                     arr = vrt.read(1).astype("float32")
                 valid = np.isfinite(arr) & (arr >= 0) & (arr < 120)
-                chm_10m = np.where(valid, arr, chm_10m)
+                # Tiles do not overlap; use maximum so an out-of-tile zero
+                # cannot overwrite valid canopy from another QuadKey.
+                chm_10m = np.maximum(chm_10m, np.where(valid, arr, 0.0))
                 with WarpedVRT(
                     src, crs=crs, transform=z_transform, width=zw, height=zh,
                     resampling=Resampling.bilinear,
                 ) as vrt:
                     arr_zoom = vrt.read(1).astype("float32")
                 valid_zoom = np.isfinite(arr_zoom) & (arr_zoom >= 0) & (arr_zoom < 120)
-                chm_zoom = np.where(valid_zoom, arr_zoom, chm_zoom)
+                chm_zoom = np.maximum(chm_zoom, np.where(valid_zoom, arr_zoom, 0.0))
                 read_any = True
         except Exception as exc:  # noqa: BLE001 - keep reading other tiles
             print(f"Warning: failed to read {meta_url}: {exc}")
@@ -343,7 +345,7 @@ def render_science_figure(data: dict, out_png: Path, site_label: str = "Yosemite
     ax_d.text(0.02, 0.955, "d", transform=ax_d.transAxes, fontsize=14, fontweight="bold", color="#0f172a", va="top")
     ax_d.set_title("Canopy Height Stratification by Elevation Zone", fontsize=12, fontweight="bold", color="#0f172a", pad=8)
 
-    footer = "Reproducible Python Pipeline (Meta/WRI 1m + ETH 10m + Copernicus DEM)"
+    footer = "Reproducible Python Pipeline (Meta/WRI 1 m + Copernicus DEM GLO-30)"
     if data.get("is_synthetic"):
         footer += "  •  [LAYOUT VERIFICATION PREVIEW — Run live mode for real satellite COGs]"
     fig.text(0.055, 0.018, footer, fontsize=9, color="#64748b")
