@@ -27,6 +27,15 @@ Generated from real Landsat Collection 2 Level-2 scene
 `LC08_L2SP_015042_20250321_02_T1` (cloud cover 5.05%) and ESA WorldCover
 2021 via Microsoft Planetary Computer STAC — no login or API key.
 
+### Theme C real-data run (Meta/WRI 1 m canopy + Copernicus DEM)
+
+![Yosemite canopy height and terrain](figures/theme_c_canopy_yosemite_real.png)
+
+Meta/WRI 1 m canopy COGs are located by standard Bing QuadKey in the
+AWS Open Data bucket `dataforgood-fb-data`, read as windows with Rasterio,
+and reprojected from EPSG:3857 to the local UTM zone (EPSG:32611) before
+statistics or overlay with the Copernicus DEM GLO-30 hillshade.
+
 ## Repository Layout
 
 - `src/stac_rs_pipeline/`: Standalone Python pipeline scripts.
