@@ -19,6 +19,14 @@ Cloud-native **STAC API + COG** automated remote sensing and LiDAR/DEM analysis 
 
 > Run `notebooks/Science_Remote_Sensing_Colab.ipynb` in Google Colab (~2–3 minutes, no login required for public STAC collections) to stream live satellite scenes and export 1600×1200 or 300 DPI figures.
 
+### Real-data run (2026-12-10)
+
+![Miami SUHI from Landsat 8/9 and ESA WorldCover](figures/theme_a_suhi_miami_real.png)
+
+Generated from real Landsat Collection 2 Level-2 scene
+`LC08_L2SP_015042_20250321_02_T1` (cloud cover 5.05%) and ESA WorldCover
+2021 via Microsoft Planetary Computer STAC — no login or API key.
+
 ## Repository Layout
 
 - `src/stac_rs_pipeline/`: Standalone Python pipeline scripts.
